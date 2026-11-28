@@ -1,651 +1,694 @@
--- Prime Dash / Delta — fly probe su actor.position / body.Velocity
--- Handle: getrenv()._G.__SG056Control
--- Niente hookmetamethod. Solo tabelle + Heartbeat/task.
+--[[
+  Search Remote Logger — Delta Executor (UNC / sUNC)
+  Mira: identificare RemoteEvent/RemoteFunction usati durante Search sui searchables.
+
+  Dal decompile (Guide / FreezeMeter / BoatClient / place dump):
+  - Searchables = CollectionService tag "CW_Search"
+  - UI: ProximityPrompt ActionText "Search" (Hold E)
+  - Client NON chiama FireServer esplicito per Search
+  - Remotes noti in ReplicatedStorage (nessuno "Search"):
+      BoatMessage, BoatEscape, Crouch, MonsterCatch, MonsterAlert,
+      PassOffer, Goggles, PlayAgain, Jumpscare, BecomeMouse, Revive, AdminAction
+  → Il logger correla ogni traffic di rete entro una finestra dopo PromptTriggered/Searched.
+]]
 
 local Players = game:GetService("Players")
-local RunService = game:GetService("RunService")
-local LocalPlayer = Players.LocalPlayer
+local UIS = game:GetService("UserInputService")
+local PPS = game:GetService("ProximityPromptService")
+local CS = game:GetService("CollectionService")
+local RS = game:GetService("ReplicatedStorage")
+local HttpService = game:GetService("HttpService")
 
-local UNIT_SCALE = 25 / 7
-local Q16 = 65536
-local LOG_DT = 0.1
-local FLY_STUDS_PER_SEC = 18 -- target salita (studs/s) → convertita in Q16 sim
-local POS_BUMP_STUDS = 0.35 -- bump position.y per tick in mode POSITION/BOTH
+local LP = Players.LocalPlayer
+local PG = LP:WaitForChild("PlayerGui")
 
-local MODE = "VELOCITY" -- VELOCITY | POSITION | BOTH | HOLD (solo log)
-
-local env = _G
-pcall(function()
-	if typeof(getgenv) == "function" then
-		env = getgenv()
-	end
-end)
-
-if typeof(env.__PrimeDashFlyProbe) == "table" and typeof(env.__PrimeDashFlyProbe.stop) == "function" then
-	pcall(env.__PrimeDashFlyProbe.stop)
-end
-
-local running = false
-local token = 0
-local lines = {}
-local controlRef = nil
-local conns = {}
-
-local function track(conn)
-	conns[#conns + 1] = conn
-	return conn
-end
-
-local function clearConns()
-	for i = 1, #conns do
-		pcall(function()
-			conns[i]:Disconnect()
+-- ── UNC / sUNC helpers ──────────────────────────────────────────────────────
+local function resolve(names)
+	for _, n in ipairs(names) do
+		local ok, fn = pcall(function()
+			return rawget(getfenv(), n) or (getgenv and getgenv()[n]) or _G[n]
 		end)
-	end
-	table.clear(conns)
-end
-
-------------------------------------------------------------------- math Q16 / world
-local function studsToSimQ16(studs)
-	return math.floor((studs / UNIT_SCALE) * Q16 + (studs < 0 and -0.5 or 0.5))
-end
-
-local function simQ16ToStuds(raw)
-	if typeof(raw) ~= "number" then
-		return 0
-	end
-	return (raw / Q16) * UNIT_SCALE
-end
-
-local function flyVelocityY()
-	return studsToSimQ16(FLY_STUDS_PER_SEC)
-end
-
-local function posBumpY()
-	return studsToSimQ16(POS_BUMP_STUDS)
-end
-
-------------------------------------------------------------------- GUI
-local function guiParent()
-	if typeof(gethui) == "function" then
-		local ok, host = pcall(gethui)
-		if ok and typeof(host) == "Instance" then
-			return host
+		if ok and typeof(fn) == "function" then
+			return fn
 		end
 	end
-	local ok, core = pcall(function()
-		return game:GetService("CoreGui")
-	end)
-	if ok and core then
-		return core
-	end
-	return LocalPlayer:WaitForChild("PlayerGui")
+	return nil
 end
 
-local host = guiParent()
-for _, parent in ipairs({ host, LocalPlayer:FindFirstChild("PlayerGui") }) do
-	local old = parent and parent:FindFirstChild("PrimeDashFlyProbe")
-	if old then
-		pcall(function()
-			old:Destroy()
-		end)
-	end
+local setclipboard = resolve({ "setclipboard", "toclipboard", "set_clipboard" })
+	or (Clipboard and Clipboard.set)
+local hookmetamethod = resolve({ "hookmetamethod" })
+local getnamecallmethod = resolve({ "getnamecallmethod" })
+local checkcaller = resolve({ "checkcaller" }) or function()
+	return false
+end
+local newcclosure = resolve({ "newcclosure" }) or function(f)
+	return f
+end
+local cloneref = resolve({ "cloneref" }) or function(x)
+	return x
 end
 
+-- ── Config ──────────────────────────────────────────────────────────────────
+local WINDOW_SEC = 2.0 -- finestra post-Search in cui ogni remote è sospetto
+local MAX_LINES = 400
+
+-- Remotes noti dal dump: non sono Search (filtrati fuori dalla finestra)
+local KNOWN_NOISE = {
+	BoatMessage = true,
+	BoatEscape = true,
+	Crouch = true,
+	MonsterCatch = true,
+	MonsterAlert = true,
+	PassOffer = true,
+	Goggles = true,
+	PlayAgain = true,
+	Jumpscare = true,
+	BecomeMouse = true,
+	Revive = true,
+	AdminAction = true,
+	Toggle = true, -- flashlight tool
+}
+
+-- Nomi/path che restano interessanti anche fuori finestra
+local INTEREST_PAT = {
+	"search",
+	"searched",
+	"searchable",
+	"cw_search",
+	"loot",
+	"interact",
+	"prompt",
+	"key",
+	"keys",
+	"padlock",
+	"use",
+	"action",
+	"hold",
+}
+
+-- ── State ───────────────────────────────────────────────────────────────────
+local running = false
+local lines = {}
+local hooks = {}
+local conns = {}
+local windowUntil = 0
+local lastSearchCtx = ""
+local origNamecall = nil
+
+-- ── Log / GUI ───────────────────────────────────────────────────────────────
 local gui = Instance.new("ScreenGui")
-gui.Name = "PrimeDashFlyProbe"
+gui.Name = "SearchRemoteLogger"
 gui.ResetOnSpawn = false
 gui.IgnoreGuiInset = true
-gui.DisplayOrder = 2147483647
 gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-gui.Parent = host
+gui.DisplayOrder = 120
+gui.Parent = PG
 
 local frame = Instance.new("Frame")
-frame.Size = UDim2.fromOffset(480, 560)
-frame.Position = UDim2.new(0.5, -240, 0.5, -280)
-frame.BackgroundColor3 = Color3.fromRGB(16, 18, 24)
-frame.BackgroundTransparency = 0.05
+frame.Name = "Main"
+frame.AnchorPoint = Vector2.new(0, 0.5)
+frame.Position = UDim2.new(0, 12, 0.5, 0)
+frame.Size = UDim2.fromOffset(420, 360)
+frame.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
 frame.BorderSizePixel = 0
-frame.Active = true
-frame.Draggable = true
-frame.ZIndex = 1000
 frame.Parent = gui
 
 local corner = Instance.new("UICorner")
-corner.CornerRadius = UDim.new(0, 12)
+corner.CornerRadius = UDim.new(0, 8)
 corner.Parent = frame
-
-local stroke = Instance.new("UIStroke")
-stroke.Color = Color3.fromRGB(90, 140, 210)
-stroke.Thickness = 1.2
-stroke.Transparency = 0.35
-stroke.Parent = frame
 
 local title = Instance.new("TextLabel")
 title.BackgroundTransparency = 1
+title.Position = UDim2.fromOffset(12, 8)
 title.Size = UDim2.new(1, -24, 0, 22)
-title.Position = UDim2.fromOffset(12, 10)
 title.Font = Enum.Font.GothamBold
 title.TextSize = 15
 title.TextXAlignment = Enum.TextXAlignment.Left
-title.TextColor3 = Color3.fromRGB(235, 240, 248)
-title.Text = "Prime Dash Fly Probe (Delta)"
+title.TextColor3 = Color3.fromRGB(235, 235, 240)
+title.Text = "Search Remote Logger"
 title.Parent = frame
 
-local function makeBtn(text, xScale, xOffset, y, color)
-	local btn = Instance.new("TextButton")
-	btn.Size = UDim2.new(xScale, -16, 0, 32)
-	btn.Position = UDim2.new(xOffset, xOffset == 0 and 12 or 4, 0, y)
-	btn.BackgroundColor3 = color
-	btn.BorderSizePixel = 0
-	btn.AutoButtonColor = true
-	btn.Font = Enum.Font.GothamBold
-	btn.TextSize = 12
-	btn.TextColor3 = Color3.new(1, 1, 1)
-	btn.Text = text
-	btn.Parent = frame
+local status = Instance.new("TextLabel")
+status.BackgroundTransparency = 1
+status.Position = UDim2.fromOffset(12, 30)
+status.Size = UDim2.new(1, -24, 0, 16)
+status.Font = Enum.Font.Gotham
+status.TextSize = 12
+status.TextXAlignment = Enum.TextXAlignment.Left
+status.TextColor3 = Color3.fromRGB(160, 160, 170)
+status.Text = "Idle — Start, poi tieni E su un searchable"
+status.Parent = frame
+
+local btnRow = Instance.new("Frame")
+btnRow.BackgroundTransparency = 1
+btnRow.Position = UDim2.fromOffset(12, 52)
+btnRow.Size = UDim2.new(1, -24, 0, 30)
+btnRow.Parent = frame
+
+local function mkBtn(text, xScale, color)
+	local b = Instance.new("TextButton")
+	b.Size = UDim2.new(xScale, -4, 1, 0)
+	b.BackgroundColor3 = color
+	b.BorderSizePixel = 0
+	b.Font = Enum.Font.GothamBold
+	b.TextSize = 13
+	b.TextColor3 = Color3.new(1, 1, 1)
+	b.Text = text
+	b.AutoButtonColor = true
+	b.Parent = btnRow
 	local c = Instance.new("UICorner")
-	c.CornerRadius = UDim.new(0, 8)
-	c.Parent = btn
-	return btn
+	c.CornerRadius = UDim.new(0, 6)
+	c.Parent = b
+	return b
 end
 
-local startBtn = makeBtn("START", 1 / 3, 0, 40, Color3.fromRGB(42, 118, 78))
-local stopBtn = makeBtn("STOP", 1 / 3, 1 / 3, 40, Color3.fromRGB(140, 60, 60))
-local copyBtn = makeBtn("COPIA LOG", 1 / 3, 2 / 3, 40, Color3.fromRGB(45, 95, 170))
-local modeBtn = makeBtn("MODE: VELOCITY", 1, 0, 78, Color3.fromRGB(42, 48, 64))
+local layout = Instance.new("UIListLayout")
+layout.FillDirection = Enum.FillDirection.Horizontal
+layout.Padding = UDim.new(0, 6)
+layout.Parent = btnRow
 
-local logFrame = Instance.new("ScrollingFrame")
-logFrame.Position = UDim2.fromOffset(12, 118)
-logFrame.Size = UDim2.new(1, -24, 1, -130)
-logFrame.BackgroundColor3 = Color3.fromRGB(10, 12, 16)
-logFrame.BackgroundTransparency = 0.2
-logFrame.BorderSizePixel = 0
-logFrame.ScrollBarThickness = 5
-logFrame.ScrollBarImageColor3 = Color3.fromRGB(90, 140, 210)
-logFrame.CanvasSize = UDim2.new(0, 0, 0, 0)
-logFrame.AutomaticCanvasSize = Enum.AutomaticSize.Y
-logFrame.Parent = frame
+local btnStart = mkBtn("Start", 0.28, Color3.fromRGB(40, 140, 70))
+local btnStop = mkBtn("Stop", 0.28, Color3.fromRGB(150, 50, 50))
+local btnCopy = mkBtn("Copia Log", 0.36, Color3.fromRGB(50, 90, 160))
+btnStop.AutoButtonColor = false
 
-local logCorner = Instance.new("UICorner")
-logCorner.CornerRadius = UDim.new(0, 8)
-logCorner.Parent = logFrame
+local scroll = Instance.new("ScrollingFrame")
+scroll.Position = UDim2.fromOffset(12, 92)
+scroll.Size = UDim2.new(1, -24, 1, -104)
+scroll.BackgroundColor3 = Color3.fromRGB(10, 10, 14)
+scroll.BorderSizePixel = 0
+scroll.ScrollBarThickness = 6
+scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+scroll.Parent = frame
 
-local logPad = Instance.new("UIPadding")
-logPad.PaddingLeft = UDim.new(0, 8)
-logPad.PaddingRight = UDim.new(0, 8)
-logPad.PaddingTop = UDim.new(0, 6)
-logPad.PaddingBottom = UDim.new(0, 6)
-logPad.Parent = logFrame
+local sc = Instance.new("UICorner")
+sc.CornerRadius = UDim.new(0, 6)
+sc.Parent = scroll
 
-local logLayout = Instance.new("UIListLayout")
-logLayout.Padding = UDim.new(0, 2)
-logLayout.SortOrder = Enum.SortOrder.LayoutOrder
-logLayout.Parent = logFrame
+local logLabel = Instance.new("TextLabel")
+logLabel.BackgroundTransparency = 1
+logLabel.Position = UDim2.fromOffset(8, 6)
+logLabel.Size = UDim2.new(1, -16, 0, 0)
+logLabel.AutomaticSize = Enum.AutomaticSize.Y
+logLabel.Font = Enum.Font.Code
+logLabel.TextSize = 12
+logLabel.TextXAlignment = Enum.TextXAlignment.Left
+logLabel.TextYAlignment = Enum.TextYAlignment.Top
+logLabel.TextColor3 = Color3.fromRGB(210, 215, 220)
+logLabel.TextWrapped = true
+logLabel.Text = ""
+logLabel.Parent = scroll
 
-local logOrder = 0
-local C_INFO = Color3.fromRGB(205, 212, 222)
-local C_OK = Color3.fromRGB(70, 200, 120)
-local C_WARN = Color3.fromRGB(230, 170, 60)
-local C_ACT = Color3.fromRGB(110, 175, 240)
-local C_ERR = Color3.fromRGB(230, 90, 90)
-local C_WIN = Color3.fromRGB(80, 230, 180)
-
-local function log(text, color)
-	logOrder += 1
-	lines[#lines + 1] = text
-	local label = Instance.new("TextLabel")
-	label.BackgroundTransparency = 1
-	label.Size = UDim2.new(1, 0, 0, 0)
-	label.AutomaticSize = Enum.AutomaticSize.Y
-	label.Font = Enum.Font.Code
-	label.TextSize = 12
-	label.TextXAlignment = Enum.TextXAlignment.Left
-	label.TextYAlignment = Enum.TextYAlignment.Top
-	label.TextWrapped = true
-	label.LayoutOrder = logOrder
-	label.TextColor3 = color or C_INFO
-	label.Text = text
-	label.Parent = logFrame
+local function refreshLog()
+	local text = table.concat(lines, "\n")
+	logLabel.Text = text
 	task.defer(function()
-		logFrame.CanvasPosition = Vector2.new(0, logFrame.AbsoluteCanvasSize.Y)
+		local h = logLabel.TextBounds.Y + 16
+		scroll.CanvasSize = UDim2.fromOffset(0, h)
+		scroll.CanvasPosition = Vector2.new(0, math.max(0, h - scroll.AbsoluteSize.Y))
 	end)
 end
 
-------------------------------------------------------------------- control / actor
-local function getGameG()
-	local ok, renv = pcall(function()
-		return getrenv()
-	end)
-	if ok and typeof(renv) == "table" and typeof(renv._G) == "table" then
-		return renv._G
-	end
-	if typeof(_G) == "table" then
-		return _G
-	end
-	return nil
+local function stamp()
+	return os.date("%H:%M:%S")
 end
 
-local function getControl()
-	local g = getGameG()
-	if typeof(g) == "table" and typeof(g.__SG056Control) == "table" then
-		return g.__SG056Control, "getrenv._G.__SG056Control"
+local function push(tag, msg)
+	local line = string.format("[%s] [%s] %s", stamp(), tag, msg)
+	lines[#lines + 1] = line
+	while #lines > MAX_LINES do
+		table.remove(lines, 1)
 	end
-	local ok, genv = pcall(function()
-		return getgenv()
-	end)
-	if ok and typeof(genv) == "table" and typeof(genv.__SG056Control) == "table" then
-		return genv.__SG056Control, "getgenv.__SG056Control"
-	end
-	return nil, nil
+	refreshLog()
+	print("[SearchLogger]", line)
 end
 
-local function getActor(ctrl)
-	if typeof(ctrl) ~= "table" then
-		return nil
+-- ── Helpers ─────────────────────────────────────────────────────────────────
+local function fullPath(inst)
+	if typeof(inst) ~= "Instance" then
+		return tostring(inst)
 	end
-	local actor = ctrl.actor
-	if typeof(actor) == "table" then
-		return actor
+	local parts = {}
+	local n = inst
+	local guard = 0
+	while n and n ~= game and guard < 24 do
+		table.insert(parts, 1, n.Name)
+		n = n.Parent
+		guard += 1
 	end
-	return nil
+	return table.concat(parts, ".")
 end
 
-local function readXYZ(t)
-	if typeof(t) ~= "table" then
-		return nil, nil, nil
+local function isSearchPrompt(prompt)
+	if not prompt or not prompt:IsA("ProximityPrompt") then
+		return false
 	end
-	local x = t.x
-	if x == nil then
-		x = t.X
-	end
-	local y = t.y
-	if y == nil then
-		y = t.Y
-	end
-	local z = t.z
-	if z == nil then
-		z = t.Z
-	end
-	if typeof(x) ~= "number" or typeof(y) ~= "number" or typeof(z) ~= "number" then
-		return nil, nil, nil
-	end
-	return x, y, z
-end
-
-local function readPos(actor)
-	if typeof(actor) ~= "table" then
-		return nil, nil, nil
-	end
-	return readXYZ(actor.position)
-end
-
-local function readVel(actor)
-	if typeof(actor) ~= "table" or typeof(actor.body) ~= "table" then
-		return nil, nil, nil
-	end
-	local body = actor.body
-	local vel = body.Velocity or body.velocity
-	return readXYZ(vel)
-end
-
-local function writeVelY(actor, yRaw)
-	local body = actor.body
-	if typeof(body) ~= "table" then
-		return false, "no body"
-	end
-	local vel = body.Velocity or body.velocity
-	if typeof(vel) ~= "table" then
-		return false, "no Velocity"
-	end
-	if vel.y ~= nil then
-		vel.y = yRaw
+	local act = string.lower(tostring(prompt.ActionText or ""))
+	if string.find(act, "search", 1, true) then
 		return true
 	end
-	if vel.Y ~= nil then
-		vel.Y = yRaw
-		return true
+	local m = prompt.Parent
+	while m do
+		if CS:HasTag(m, "CW_Search") then
+			return true
+		end
+		m = m.Parent
 	end
-	return false, "no y field"
+	return false
 end
 
-local function writePosY(actor, yRaw)
-	local pos = actor.position
-	if typeof(pos) ~= "table" then
-		return false, "no position"
+local function searchModelFromPrompt(prompt)
+	local m = prompt and prompt.Parent
+	while m do
+		if CS:HasTag(m, "CW_Search") then
+			return m
+		end
+		m = m.Parent
 	end
-	if pos.y ~= nil then
-		pos.y = yRaw
-		return true
-	end
-	if pos.Y ~= nil then
-		pos.Y = yRaw
-		return true
-	end
-	return false, "no y field"
+	return prompt and prompt.Parent
 end
 
-local function holdOverride(ctrl)
-	-- fermo: niente diagonale void; jump off
-	ctrl.override = {
-		x = 0,
-		y = 0,
-		jump = false,
-		punch = false,
-	}
-	pcall(function()
-		ctrl.overrideHeld = false
-		ctrl.overridePunchHeld = false
-	end)
+local function openWindow(ctx)
+	windowUntil = os.clock() + WINDOW_SEC
+	lastSearchCtx = ctx
+	push("WINDOW", string.format("aperta %.1fs — %s", WINDOW_SEC, ctx))
 end
 
-local function clearOverride(ctrl, reason)
-	if typeof(ctrl) ~= "table" then
-		log("[STOP] no control (" .. reason .. ")", C_WARN)
-		return
-	end
-	local ok, err = pcall(function()
-		ctrl.override = nil
-		ctrl.overrideHeld = false
-		ctrl.overridePunchHeld = false
-	end)
-	if ok then
-		log("[STOP] override=nil (" .. reason .. ")", C_OK)
-	else
-		log("[STOP] clear fail: " .. tostring(err), C_ERR)
-	end
+local function inWindow()
+	return os.clock() <= windowUntil
 end
 
-------------------------------------------------------------------- modes UI
-local MODES = { "VELOCITY", "POSITION", "BOTH", "HOLD" }
-
-local function paintMode()
-	modeBtn.Text = "MODE: " .. MODE
-	if MODE == "VELOCITY" then
-		modeBtn.BackgroundColor3 = Color3.fromRGB(42, 118, 78)
-	elseif MODE == "POSITION" then
-		modeBtn.BackgroundColor3 = Color3.fromRGB(45, 95, 170)
-	elseif MODE == "BOTH" then
-		modeBtn.BackgroundColor3 = Color3.fromRGB(120, 90, 40)
-	else
-		modeBtn.BackgroundColor3 = Color3.fromRGB(42, 48, 64)
-	end
-end
-
-------------------------------------------------------------------- run
-local function stopProbe(reason)
-	running = false
-	token += 1
-	clearConns()
-	clearOverride(controlRef, reason)
-	startBtn.Text = "START"
-	startBtn.BackgroundColor3 = Color3.fromRGB(42, 118, 78)
-end
-
-local function applyFly(actor)
-	if MODE == "HOLD" then
-		return "hold", nil, nil
-	end
-	local vy = flyVelocityY()
-	local bump = posBumpY()
-	local vOk, vErr, pOk, pErr
-
-	if MODE == "VELOCITY" or MODE == "BOTH" then
-		vOk, vErr = writeVelY(actor, vy)
-		-- azzera anche force Y se presente (riduce push gravità locale)
-		pcall(function()
-			local f = actor.body.Force
-			if typeof(f) == "table" and typeof(f.y) == "number" then
-				f.y = 0
-			end
-		end)
-	end
-
-	if MODE == "POSITION" or MODE == "BOTH" then
-		local _, y = readPos(actor)
-		if y ~= nil then
-			pOk, pErr = writePosY(actor, y + bump)
-		else
-			pOk, pErr = false, "no y"
+local function interestingName(path)
+	local s = string.lower(path)
+	for _, pat in ipairs(INTEREST_PAT) do
+		if string.find(s, pat, 1, true) then
+			return true
 		end
 	end
-
-	return MODE, vOk, vErr, pOk, pErr
+	return false
 end
 
-local function startProbe()
-	if running then
-		log("[TEST] already running", C_WARN)
+local function serializeArg(a, depth)
+	depth = depth or 0
+	if depth > 3 then
+		return "..."
+	end
+	local t = typeof(a)
+	if t == "Instance" then
+		return string.format("%s(%s)", a.ClassName, fullPath(a))
+	elseif t == "table" then
+		local ok, encoded = pcall(function()
+			return HttpService:JSONEncode(a)
+		end)
+		if ok then
+			return encoded
+		end
+		local bits = {}
+		local n = 0
+		for k, v in pairs(a) do
+			n += 1
+			if n > 12 then
+				bits[#bits + 1] = "..."
+				break
+			end
+			bits[#bits + 1] = tostring(k) .. "=" .. serializeArg(v, depth + 1)
+		end
+		return "{" .. table.concat(bits, ", ") .. "}"
+	elseif t == "string" then
+		if #a > 120 then
+			return string.format("%q…", a:sub(1, 120))
+		end
+		return string.format("%q", a)
+	elseif t == "Vector3" or t == "CFrame" or t == "Color3" then
+		return tostring(a)
+	else
+		return tostring(a)
+	end
+end
+
+local function serializeArgs(...)
+	local n = select("#", ...)
+	if n == 0 then
+		return "(no args)"
+	end
+	local bits = {}
+	for i = 1, n do
+		bits[i] = "[" .. i .. "]=" .. serializeArg(select(i, ...))
+	end
+	return table.concat(bits, " | ")
+end
+
+local function argsMentionSearch(...)
+	local n = select("#", ...)
+	for i = 1, n do
+		local a = select(i, ...)
+		if typeof(a) == "Instance" then
+			if CS:HasTag(a, "CW_Search") then
+				return true
+			end
+			if a:IsA("ProximityPrompt") and isSearchPrompt(a) then
+				return true
+			end
+			local p = string.lower(fullPath(a))
+			if string.find(p, "search", 1, true) then
+				return true
+			end
+		elseif typeof(a) == "string" then
+			local s = string.lower(a)
+			if string.find(s, "search", 1, true) or string.find(s, "cw_search", 1, true) then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+local function shouldLogRemote(remote, ...)
+	if not running then
+		return false
+	end
+	if inWindow() then
+		return true
+	end
+	local path = fullPath(remote)
+	local name = remote.Name
+	if interestingName(path) or interestingName(name) then
+		return true
+	end
+	if argsMentionSearch(...) then
+		return true
+	end
+	-- fuori finestra: ignora noise noti
+	if KNOWN_NOISE[name] then
+		return false
+	end
+	-- remoto sconosciuto fuori finestra: logga comunque (possibile candidato)
+	return true
+end
+
+local function logRemote(kind, remote, ...)
+	if not shouldLogRemote(remote, ...) then
 		return
 	end
+	local path = fullPath(remote)
+	local mark = inWindow() and "HOT" or (KNOWN_NOISE[remote.Name] and "noise" or "remote")
+	local win = inWindow() and (" window=" .. lastSearchCtx) or ""
+	push(
+		mark,
+		string.format(
+			"%s %s  class=%s  path=%s%s\n      args: %s",
+			kind,
+			remote.Name,
+			remote.ClassName,
+			path,
+			win,
+			serializeArgs(...)
+		)
+	)
+end
 
-	local ctrl, source = getControl()
-	if typeof(ctrl) ~= "table" then
-		log("[FAIL] __SG056Control assente. Entra in round su Delta.", C_ERR)
+-- ── Hooks ───────────────────────────────────────────────────────────────────
+local function wrapRemote(remote)
+	if hooks[remote] then
 		return
 	end
-
-	local actor = getActor(ctrl)
-	if typeof(actor) ~= "table" then
-		log("[FAIL] control.actor nil — aspetta attach gameplay", C_ERR)
+	if not (remote:IsA("RemoteEvent") or remote:IsA("RemoteFunction") or remote:IsA("UnreliableRemoteEvent")) then
 		return
 	end
+	hooks[remote] = true
 
-	controlRef = ctrl
-	running = true
-	token += 1
-	local my = token
-	startBtn.Text = "FLYING"
-	startBtn.BackgroundColor3 = Color3.fromRGB(90, 90, 50)
+	if remote:IsA("RemoteEvent") or remote:IsA("UnreliableRemoteEvent") then
+		local old = remote.FireServer
+		remote.FireServer = newcclosure(function(self, ...)
+			if self == remote and running and not checkcaller() then
+				logRemote("FireServer", remote, ...)
+			end
+			return old(self, ...)
+		end)
+	elseif remote:IsA("RemoteFunction") then
+		local old = remote.InvokeServer
+		remote.InvokeServer = newcclosure(function(self, ...)
+			if self == remote and running and not checkcaller() then
+				logRemote("InvokeServer", remote, ...)
+			end
+			return old(self, ...)
+		end)
+	end
+end
 
-	local px, py, pz = readPos(actor)
-	local vx, vy, vz = readVel(actor)
-	local targetVy = flyVelocityY()
+local function scanRemotes(root)
+	for _, d in ipairs(root:GetDescendants()) do
+		pcall(wrapRemote, d)
+	end
+end
 
-	log("=== FLY PROBE ===", C_ACT)
-	log("source=" .. tostring(source) .. " mode=" .. MODE, C_INFO)
-	log(string.format(
-		"UnitScale=%.6f Q16=%d flyVyQ16=%d (%.1f studs/s) bump=%.2f studs",
-		UNIT_SCALE,
-		Q16,
-		targetVy,
-		FLY_STUDS_PER_SEC,
-		POS_BUMP_STUDS
-	), C_INFO)
-	log(string.format(
-		"[BASE] pos=%s,%s,%s vel=%s,%s,%s",
-		tostring(px),
-		tostring(py),
-		tostring(pz),
-		tostring(vx),
-		tostring(vy),
-		tostring(vz)
-	), C_OK)
-	log("[TEST] override x=0 y=0 jump=false mentre forziamo fisica", C_INFO)
-	log("[WARN] prediction locale: snap server / FallY / laser ancora validi", C_WARN)
+local function installNamecallHook()
+	if not hookmetamethod or not getnamecallmethod then
+		push("INFO", "hookmetamethod assente — uso solo wrap FireServer/InvokeServer")
+		return
+	end
+	if origNamecall then
+		return
+	end
+	origNamecall = hookmetamethod(
+		game,
+		"__namecall",
+		newcclosure(function(self, ...)
+			local method = getnamecallmethod()
+			if running and not checkcaller() then
+				local m = string.lower(tostring(method))
+				if
+					(m == "fireserver" or m == "invokeserver")
+					and typeof(self) == "Instance"
+					and (self:IsA("RemoteEvent") or self:IsA("RemoteFunction") or self:IsA("UnreliableRemoteEvent"))
+				then
+					logRemote(method, self, ...)
+				end
+			end
+			return origNamecall(self, ...)
+		end)
+	)
+	push("INFO", "hook __namecall attivo (FireServer / InvokeServer)")
+end
 
-	local yStart = py
-	local yPeak = py or 0
-	local successArmed = false
-	local snapCount = 0
-	local lastY = py
-	local lastLog = 0
-	local writes = 0
-	local writeFails = 0
-
-	-- write ogni frame (sim ~30Hz, Heartbeat tipicamente più fitto)
-	track(RunService.Heartbeat:Connect(function()
-		if not running or my ~= token then
+local function trackSearchable(obj)
+	if not obj then
+		return
+	end
+	local c = obj:GetAttributeChangedSignal("Searched"):Connect(function()
+		if not running then
 			return
 		end
-		local ok, err = pcall(function()
-			holdOverride(controlRef)
-			local a = getActor(controlRef)
-			if typeof(a) ~= "table" then
-				return
-			end
-			if a.eliminated == true then
-				log("[FAIL] eliminated=true durante fly (void/laser/server)", C_ERR)
-				stopProbe("eliminated")
-				return
-			end
-			local _, vOk, vErr, pOk, pErr = applyFly(a)
-			writes += 1
-			if MODE ~= "HOLD" then
-				if (MODE == "VELOCITY" or MODE == "BOTH") and vOk == false then
-					writeFails += 1
-					if writeFails <= 3 then
-						log("[ERR] velocity write: " .. tostring(vErr), C_ERR)
-					end
-				end
-				if (MODE == "POSITION" or MODE == "BOTH") and pOk == false then
-					writeFails += 1
-					if writeFails <= 3 then
-						log("[ERR] position write: " .. tostring(pErr), C_ERR)
-					end
-				end
-			end
-		end)
-		if not ok then
-			log("[ERR] heartbeat: " .. tostring(err), C_ERR)
-		end
-	end))
-
-	-- log / success detection a 0.1s
-	task.spawn(function()
-		while running and my == token do
-			local ok, err = pcall(function()
-				local a = getActor(controlRef)
-				if typeof(a) ~= "table" then
-					log("[WARN] actor nil", C_WARN)
-					return
-				end
-				local x, y, z = readPos(a)
-				local vx2, vy2, vz2 = readVel(a)
-				local now = os.clock()
-				if now - lastLog >= LOG_DT then
-					lastLog = now
-					log(string.format(
-						"[MON] pos.x=%s pos.y=%s (%.2f st) pos.z=%s | vel=%s,%s,%s | w=%d",
-						tostring(x),
-						tostring(y),
-						simQ16ToStuds(y or 0),
-						tostring(z),
-						tostring(vx2),
-						tostring(vy2),
-						tostring(vz2),
-						writes
-					), C_ACT)
-
-					if typeof(y) == "number" then
-						if y > yPeak then
-							yPeak = y
-						end
-						if typeof(yStart) == "number" then
-							local riseStuds = simQ16ToStuds(y - yStart)
-							if riseStuds >= 2.5 and not successArmed then
-								successArmed = true
-								log(string.format(
-									"[SUCCESS] Stiamo volando! dy=%.2f studs (y %d -> %d) mode=%s",
-									riseStuds,
-									yStart,
-									y,
-									MODE
-								), C_WIN)
-							end
-						end
-						-- snap detection: crollo improvviso verso il basso mentre forziamo su
-						if typeof(lastY) == "number" and MODE ~= "HOLD" then
-							local drop = lastY - y
-							if drop > studsToSimQ16(3) then
-								snapCount += 1
-								log(string.format(
-									"[SNAP?] y drop Q16 %d (~%.2f studs) count=%d — possibile reconcile server",
-									drop,
-									simQ16ToStuds(drop),
-									snapCount
-								), C_WARN)
-								if snapCount >= 4 then
-									log("[FAIL] snap ripetuti: server/sim ributta giu la prediction", C_ERR)
-								end
-							end
-						end
-						lastY = y
-					end
-				end
-			end)
-			if not ok then
-				log("[ERR] mon: " .. tostring(err), C_ERR)
-			end
-			task.wait(LOG_DT)
+		local v = obj:GetAttribute("Searched")
+		push("ATTR", string.format("CW_Search.Searched=%s  path=%s", tostring(v), fullPath(obj)))
+		if v then
+			openWindow("Searched=" .. fullPath(obj))
 		end
 	end)
+	table.insert(conns, c)
+end
+
+local function start()
+	if running then
+		return
+	end
+	running = true
+	status.Text = "Running — Search un oggetto (Hold E)"
+	status.TextColor3 = Color3.fromRGB(90, 220, 120)
+	push("INFO", "=== START ===")
+	push(
+		"INFO",
+		"Decompile: nessun Remote 'Search' in RS. Candidati noti noise: "
+			.. table.concat({
+				"BoatMessage",
+				"BoatEscape",
+				"Crouch",
+				"MonsterCatch",
+				"MonsterAlert",
+				"PassOffer",
+				"Goggles",
+				"PlayAgain",
+				"Jumpscare",
+				"BecomeMouse",
+				"Revive",
+				"AdminAction",
+			}, ", ")
+	)
+	push("INFO", "Correlazione: ogni remote entro " .. WINDOW_SEC .. "s da PromptTriggered/Searched = HOT")
+
+	installNamecallHook()
+	scanRemotes(RS)
+	scanRemotes(game:GetService("Workspace"))
+	pcall(function()
+		scanRemotes(LP:WaitForChild("PlayerGui"))
+	end)
+	pcall(function()
+		local bp = LP:FindFirstChild("Backpack")
+		if bp then
+			scanRemotes(bp)
+		end
+	end)
+
+	table.insert(
+		conns,
+		RS.DescendantAdded:Connect(function(d)
+			pcall(wrapRemote, d)
+		end)
+	)
+
+	table.insert(
+		conns,
+		PPS.PromptTriggered:Connect(function(prompt, player)
+			if not running then
+				return
+			end
+			if player and player ~= LP then
+				return
+			end
+			if not isSearchPrompt(prompt) then
+				return
+			end
+			local model = searchModelFromPrompt(prompt)
+			local ctx = string.format(
+				"PromptTriggered Action=%q hold=%.2f path=%s model=%s",
+				tostring(prompt.ActionText),
+				prompt.HoldDuration,
+				fullPath(prompt),
+				model and fullPath(model) or "?"
+			)
+			push("SEARCH", ctx)
+			openWindow(ctx)
+		end)
+	)
+
+	table.insert(
+		conns,
+		PPS.PromptButtonHoldBegan:Connect(function(prompt, player)
+			if not running then
+				return
+			end
+			if player and player ~= LP then
+				return
+			end
+			if not isSearchPrompt(prompt) then
+				return
+			end
+			push("HOLD", "begin " .. fullPath(prompt))
+		end)
+	)
+
+	for _, obj in ipairs(CS:GetTagged("CW_Search")) do
+		trackSearchable(obj)
+	end
+	table.insert(conns, CS:GetInstanceAddedSignal("CW_Search"):Connect(trackSearchable))
+
+	for _, attr in ipairs({ "Searches", "Keys", "KeysFound" }) do
+		table.insert(
+			conns,
+			LP:GetAttributeChangedSignal(attr):Connect(function()
+				if not running then
+					return
+				end
+				push("PLR", attr .. "=" .. tostring(LP:GetAttribute(attr)))
+				if attr == "Searches" or attr == "Keys" or attr == "KeysFound" then
+					openWindow("Player." .. attr)
+				end
+			end)
+		)
+	end
+
+	-- inventory remotes (flashlight Toggle etc.)
+	local function watchChar(char)
+		if not char then
+			return
+		end
+		scanRemotes(char)
+		table.insert(
+			conns,
+			char.DescendantAdded:Connect(function(d)
+				pcall(wrapRemote, d)
+			end)
+		)
+	end
+	watchChar(LP.Character)
+	table.insert(conns, LP.CharacterAdded:Connect(watchChar))
+
+	push("INFO", "hooks pronti — esegui Search")
+end
+
+local function stop()
+	if not running then
+		return
+	end
+	running = false
+	windowUntil = 0
+	status.Text = "Stopped"
+	status.TextColor3 = Color3.fromRGB(220, 160, 90)
+	for _, c in ipairs(conns) do
+		pcall(function()
+			c:Disconnect()
+		end)
+	end
+	table.clear(conns)
+	push("INFO", "=== STOP ===")
 end
 
 local function copyLog()
-	if running then
-		stopProbe("copia log")
-	else
-		clearOverride(controlRef, "copia log")
-	end
 	local text = table.concat(lines, "\n")
-	local copied = false
-	if typeof(setclipboard) == "function" then
-		copied = pcall(setclipboard, text)
+	if text == "" then
+		status.Text = "Log vuoto"
+		return
 	end
-	if not copied and typeof(toclipboard) == "function" then
-		copied = pcall(toclipboard, text)
+	local ok = false
+	if setclipboard then
+		ok = pcall(setclipboard, text)
 	end
-	copyBtn.Text = copied and "COPIATO" or "NO CLIPBOARD"
-	task.delay(1.2, function()
-		if copyBtn and copyBtn.Parent then
-			copyBtn.Text = "COPIA LOG"
+	if not ok then
+		ok = pcall(function()
+			if typeof(writefile) == "function" then
+				writefile("SearchRemoteLog.txt", text)
+			else
+				error("no clipboard")
+			end
+		end)
+		status.Text = ok and "Salvato SearchRemoteLog.txt" or "Copia fallita (no clipboard)"
+	else
+		status.Text = "Log copiato negli appunti"
+	end
+	status.TextColor3 = Color3.fromRGB(140, 180, 255)
+end
+
+btnStart.MouseButton1Click:Connect(start)
+btnStop.MouseButton1Click:Connect(stop)
+btnCopy.MouseButton1Click:Connect(copyLog)
+
+-- drag
+do
+	local dragging = false
+	local dragStart, startPos
+	title.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = input.Position
+			startPos = frame.Position
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					dragging = false
+				end
+			end)
+		end
+	end)
+	UIS.InputChanged:Connect(function(input)
+		if not dragging then
+			return
+		end
+		if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+			local d = input.Position - dragStart
+			frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
 		end
 	end)
 end
 
-paintMode()
-
-modeBtn.MouseButton1Click:Connect(function()
-	if running then
-		log("[MODE] STOP prima di cambiare mode", C_WARN)
-		return
-	end
-	local idx = 1
-	for i = 1, #MODES do
-		if MODES[i] == MODE then
-			idx = i
-			break
-		end
-	end
-	MODE = MODES[(idx % #MODES) + 1]
-	paintMode()
-	log("[MODE] " .. MODE, C_ACT)
-end)
-
-startBtn.MouseButton1Click:Connect(function()
-	pcall(startProbe)
-end)
-stopBtn.MouseButton1Click:Connect(function()
-	pcall(function()
-		stopProbe("stop")
-	end)
-end)
-copyBtn.MouseButton1Click:Connect(function()
-	pcall(copyLog)
-end)
-
-env.__PrimeDashFlyProbe = {
-	stop = function()
-		pcall(function()
-			stopProbe("shutdown")
-		end)
-		pcall(function()
-			gui:Destroy()
-		end)
-	end,
-}
-
-log("Fly probe ready. getrenv()._G.__SG056Control.actor + Velocity/position.", C_OK)
-log("MODE: VELOCITY (default) | POSITION | BOTH | HOLD. Override fermo in aria.", C_INFO)
-log(string.format("Target +%.0f studs/s → vel.y Q16=%d", FLY_STUDS_PER_SEC, flyVelocityY()), C_INFO)
+push("INFO", "Pronto. Start → Search un CW_Search → leggi righe [HOT].")
+push("INFO", "Se Search usa solo ProximityPrompt nativo, non comparirà FireServer (atteso dal decompile).")
