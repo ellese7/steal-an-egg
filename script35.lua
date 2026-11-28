@@ -14,6 +14,7 @@
 
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
 local PPS = game:GetService("ProximityPromptService")
 local CS = game:GetService("CollectionService")
 local RS = game:GetService("ReplicatedStorage")
@@ -122,6 +123,20 @@ do
 	end
 end
 
+-- Modal fullscreen: come Xeno/script.lua — Modal=true sblocca il mouse per cliccare la GUI
+local modal = Instance.new("TextButton")
+modal.Name = "MouseModal"
+modal.Size = UDim2.fromScale(1, 1)
+modal.BackgroundTransparency = 1
+modal.Text = ""
+modal.AutoButtonColor = false
+modal.Active = false
+modal.Modal = false
+modal.Visible = false
+modal.Selectable = false
+modal.ZIndex = 0
+modal.Parent = gui
+
 local frame = Instance.new("Frame")
 frame.Name = "Main"
 frame.AnchorPoint = Vector2.new(0, 0.5)
@@ -130,6 +145,7 @@ frame.Size = UDim2.fromOffset(420, 360)
 frame.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
 frame.BorderSizePixel = 0
 frame.ZIndex = 100
+frame.Active = true
 frame.Parent = gui
 
 local corner = Instance.new("UICorner")
@@ -155,7 +171,7 @@ status.Font = Enum.Font.Gotham
 status.TextSize = 12
 status.TextXAlignment = Enum.TextXAlignment.Left
 status.TextColor3 = Color3.fromRGB(160, 160, 170)
-status.Text = "Idle — Start, poi tieni E su un searchable"
+status.Text = "Idle — Alt = mouse libero, poi Start"
 status.Parent = frame
 
 local btnRow = Instance.new("Frame")
@@ -681,11 +697,67 @@ btnStart.MouseButton1Click:Connect(start)
 btnStop.MouseButton1Click:Connect(stop)
 btnCopy.MouseButton1Click:Connect(copyLog)
 
--- drag
+-- Alt = sblocca mouse (stesso trick di Xeno: Modal + BindToRenderStep Camera+2)
+local MB_Default = Enum.MouseBehavior.Default
+local MB_Lock = Enum.MouseBehavior.LockCenter
+local KC_LAlt = Enum.KeyCode.LeftAlt
+local KC_RAlt = Enum.KeyCode.RightAlt
+local MOUSE_STEP = "SearchLoggerMouseFree"
+local mouseFree = false
+local mouseBound = false
+
+local function mouseFreeStep()
+	UIS.MouseBehavior = MB_Default
+	UIS.MouseIconEnabled = true
+end
+
+local function setMouse(free)
+	mouseFree = free
+	modal.Visible = free
+	modal.Modal = free
+	modal.Active = free
+	if free then
+		UIS.MouseIconEnabled = true
+		UIS.MouseBehavior = MB_Default
+		if not mouseBound then
+			RunService:BindToRenderStep(MOUSE_STEP, Enum.RenderPriority.Camera.Value + 2, mouseFreeStep)
+			mouseBound = true
+		end
+		status.Text = running and "Running — mouse libero (Alt per richiudere)" or "Mouse libero — clicca Start/Stop"
+		status.TextColor3 = Color3.fromRGB(140, 200, 255)
+	else
+		if mouseBound then
+			pcall(function()
+				RunService:UnbindFromRenderStep(MOUSE_STEP)
+			end)
+			mouseBound = false
+		end
+		UIS.MouseIconEnabled = false
+		UIS.MouseBehavior = MB_Lock
+		if running then
+			status.Text = "Running — Search un oggetto (Hold E)"
+			status.TextColor3 = Color3.fromRGB(90, 220, 120)
+		else
+			status.Text = "Idle — Alt = mouse libero, poi Start"
+			status.TextColor3 = Color3.fromRGB(160, 160, 170)
+		end
+	end
+end
+
+UIS.InputBegan:Connect(function(input, gp)
+	if input.KeyCode == KC_LAlt or input.KeyCode == KC_RAlt then
+		setMouse(not mouseFree)
+	end
+end)
+
+-- drag (solo con mouse libero)
 do
 	local dragging = false
 	local dragStart, startPos
 	title.InputBegan:Connect(function(input)
+		if not mouseFree then
+			return
+		end
 		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
 			dragging = true
 			dragStart = input.Position
@@ -708,5 +780,5 @@ do
 	end)
 end
 
-push("INFO", "Pronto. Start → Search un CW_Search → leggi righe [HOT].")
+push("INFO", "Alt = sblocca/blocca mouse. Poi Start → Search → leggi [HOT].")
 push("INFO", "Se Search usa solo ProximityPrompt nativo, non comparirà FireServer (atteso dal decompile).")
