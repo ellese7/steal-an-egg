@@ -101,9 +101,26 @@ local gui = Instance.new("ScreenGui")
 gui.Name = "SearchRemoteLogger"
 gui.ResetOnSpawn = false
 gui.IgnoreGuiInset = true
+gui.DisplayOrder = 2147483647 -- sempre sopra ogni altra GUI
 gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-gui.DisplayOrder = 120
-gui.Parent = PG
+pcall(function()
+	gui.ScreenInsets = Enum.ScreenInsets.None
+end)
+pcall(function()
+	gui.ClipToDeviceSafeArea = false
+end)
+-- Prefer CoreGui se l'executor lo permette, altrimenti PlayerGui
+do
+	local parented = false
+	pcall(function()
+		local CoreGui = game:GetService("CoreGui")
+		gui.Parent = CoreGui
+		parented = gui.Parent == CoreGui
+	end)
+	if not parented then
+		gui.Parent = PG
+	end
+end
 
 local frame = Instance.new("Frame")
 frame.Name = "Main"
@@ -112,6 +129,7 @@ frame.Position = UDim2.new(0, 12, 0.5, 0)
 frame.Size = UDim2.fromOffset(420, 360)
 frame.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
 frame.BorderSizePixel = 0
+frame.ZIndex = 100
 frame.Parent = gui
 
 local corner = Instance.new("UICorner")
